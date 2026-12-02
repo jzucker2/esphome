@@ -57,6 +57,23 @@ When posting results:
   (`scripts/improv/openap32.yaml`).
 - Scan replies list the neighbours' SSIDs; filter them out of anything you post.
 
+## USB Serial/JTAG RX ring heap check (#23171)
+
+`scripts/improv/usj-heap-common.yaml` (with `usj-heap-c3.yaml` and `usj-heap-s3.yaml`) logs the free internal heap
+and largest block from an `on_boot` priority 800 lambda and every 10 s, plus a 20 lines/s `SEQ` burst, with
+`logger: hardware_uart: USB_SERIAL_JTAG` and no `improv_serial`. Reset from the host and capture each boot for about
+36 s; compare the boot values of five boots per build.
+
+- The `on_boot` priority 800 value is the same to the byte on every boot of one image (a second value 132 B lower
+  shows up now and then on every build), far cleaner than a reading 30 s in. A 512 B to 65 B ring saved 444 B on the
+  S3 (ESP-IDF rounds 65 up to 68) but 312 B on the C3, both the same on every boot.
+- `usjstress.py PORT OUT SECONDS` writes text lines and random bytes into the console while capturing it; host
+  writes into a console nobody reads (about 41 KB) never timed out. `burstchk.py RAW...` then checks every `SEQ`
+  number per boot for gaps, duplicates and broken lines; it also serves the log burst check in the logger console
+  stack section below.
+- Opening a C3 or S3 USB Serial/JTAG port with DTR and RTS low resets the chip once (`rst:0x15
+  USB_UART_CHIP_RESET`); start host writes 10 s after opening.
+
 ## Logger console stack (#22596, #22597)
 
 - Log burst during Improv: an interval that logs 10 numbered `SEQ <n>` lines plus 10 lines without arguments per
@@ -80,3 +97,53 @@ When posting results:
 (keeps config dump lines, `lm` lines and state lines, and replaces addresses, the device name, signal, setup times
 and per-boot values with placeholders instead of dropping the lines) so two builds' captures diff cleanly. Recent ESPHome logs sensor states and switch, light and fan calls only at VERBOSE; at
 DEBUG a log diff sees none of them, so `lm-common.yaml` logs at VERBOSE.
+
+## Max-size Improv frame into a small console ring (#23364)
+
+- `scripts/improv_max/improvmax.py PORT OUT --secrets FILE [--reset] [--sync-burst]` (uses `../improv/improvcli.py`)
+  runs one boot per round: state, GET_DEVICE_INFO, GET_WIFI_NETWORKS, a 109-byte WIFI_SETTINGS frame (32-character
+  SSID and 63-character passphrase for a network that does not exist: expect `unable_to_connect` after 30 s and
+  `Received settings: SSID=<that SSID>,` echoed intact in the log), then the real network (expect an RPC result URL).
+  `--sync-burst` sends the max frame right after a `BURSTSTART` line, while the device is blocked writing 40 dense log
+  lines. Credentials are never printed.
+- `run.sh max NAME YAML PORT ROUNDS` (env `TREE`, `SECRETS`) uploads `esp8266.yaml` or `c3.yaml` and loops rounds,
+  erasing the saved network between rounds with esptool `erase-region` (ESP8266 4 MB preferences sector
+  `0x3FB000 0x1000`; ESP32-C3 default IDF table nvs `0x390000 0x70000`; override with `ERASE_REGION`). `densechk.py`
+  checks SEQ gaps and that every dense burst arrived intact; a capture that starts mid-burst and a burst cut by a reset
+  are skipped, not counted as broken.
+- `heapfree.h` logs the real console RX ring size (`Serial.getRxBufferSize()` on the ESP8266) and RX overruns.
+- A backup image whose app logs nowhere on USB Serial/JTAG prints only the ROM banner after a restore; compare it to an
+  earlier backup (`cmp -l`: only NVS bytes differ) to show it is the same app.
+
+## RP2 UART0 console A/B (#23364)
+
+- `scripts/improv_max/runp.sh NAME ROUNDS` (env `TREE`, `CDC`, `UART`) uploads `rp2.yaml` (Pico 2 W, logger on UART0
+  through a USB serial adapter) over USB CDC, then per round reboots with the 1200 baud touch and `picotool reboot`
+  and runs `improvmax.py` on the adapter. `rp2.yaml` wipes the preferences on every boot so each round starts
+  unprovisioned; `heapfree.h` logs the queue size and `Serial1.overflow()` as `RX OVERRUN`.
+- Result: dev's 32 B arduino-pico queue lost the 109 B frame 6 of 6 times (and the 34 B real network frame 5 of 6);
+  the PR's 128 B queue passed 12 of 12.
+- Before #23408, improv_serial dropped a request whose first byte arrived within 100 ms of the previous frame. On such
+  a build set `IMPROV_GAP=0.25` to make `improvcli.py`'s `ask()` pause before every request.
+
+## Back-to-back frames (#23408)
+
+- `scripts/improv_max/b2b.py PORT OUT ROUNDS` sends state, info, scan and state in one write and one by one right after
+  each reply, bare and with `\n`, plus bad checksum + good and checksummed but unparseable + good pairs; it prints
+  counts only. `run.sh b2b NAME YAML PORT ROUNDS` builds, uploads, erases the preferences, runs `b2b.py` and then two
+  `improvmax.py` rounds.
+- Dev before #23408: bare back-to-back frames lose exactly half (50 of 100 on the ESP8266 and the C3); with `\n` all
+  are answered.
+
+## esp-web-tools dialog in a real browser (esp-web-tools #787, #788, #789)
+
+`scripts/esp_web_tools/` (README) runs an installed Chrome through puppeteer-core with an isolated profile and
+`navigator.serial` replaced by a fake that talks to the board through `serial_ws_bridge.py`. The whole dialog runs for
+real: dashboard, Improv provisioning, erase and install through esptool-js (the USB Serial/JTAG reset works through the
+fake), and Next.
+
+- The bridge's `reset` needs a DTR edge before the RTS pulse on macOS; a lone RTS change does not reset a C3 or S3.
+- A connected ESPHome device answers the scan with an empty list, so "Change Wi-Fi" shows "Join other"; pick it and type the name (the same for a hidden network).
+- Change Wi-Fi with a wrong password on dev: the device tries every access point of a mesh network and reports
+  `unable_to_connect` after 90 s; a fresh connect reports after 30 s. Network state (RPC 7) first shipped in ESPHome
+  2026.9.0; 2026.8.2 is the "no network state" control (it needs its own ESP-IDF install, see the README).
