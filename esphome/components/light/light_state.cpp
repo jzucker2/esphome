@@ -154,7 +154,7 @@ void LightState::apply_effect_and_transformer_() {
   }
 
   // Apply transformer (if any)
-  if (this->transformer_ != nullptr) {
+  if (this->is_transformer_running_()) {
     auto values = this->transformer_->apply();
     this->is_transformer_active_ = true;
     if (values.has_value()) {
@@ -175,11 +175,33 @@ void LightState::apply_effect_and_transformer_() {
 #endif
 
     if (finished) {
+#ifdef USE_LIGHT_CALLER_ID
+      CallerIdScope caller_id_scope(*this, this->transformer_caller_id_);
+#endif
       // if the transition has written directly to the output, current_values is outdated, so update it
       this->current_values = this->transformer_->get_target_values();
+#ifdef USE_LIGHT_MOVE
+      // Like Matter's MoveWithOnOff: a move to 0% turns the light off at the end
+      const bool move_ended_dark =
+          this->moving_ && this->current_values.is_on() && this->current_values.get_brightness() == 0.0f;
+#endif
       this->transformer_->stop();
       this->is_transformer_active_ = false;
-      this->transformer_ = nullptr;
+      this->end_transformer_();
+#ifdef USE_LIGHT_MOVE
+      this->moving_ = false;
+      if (move_ended_dark) {
+        // Before the listeners run, so a command of theirs is not overwritten
+        auto call = this->make_call();
+        call.set_state(false).set_transition_length(0);
+#ifdef USE_LIGHT_CALLER_ID
+        call.set_caller_id(this->transformer_caller_id_);
+#endif
+        call.perform();
+        this->disable_loop_if_idle_();
+        return;
+      }
+#endif
 #ifdef USE_LIGHT_TRANSITION_PUBLISH_INTERVAL
       if (this->transition_publish_enabled_) {
         // Report the end state from remote_values; a flash's stop() left publishing to us
@@ -206,9 +228,12 @@ void LightState::write_if_pending_() {
 
 bool LightState::set_external_state(const LightColorValues &values) {
   // Either would write its own values over the reported ones
-  if (this->next_write_ || this->transformer_ != nullptr) {
+  if (this->next_write_ || this->is_transformer_running_()) {
     return false;
   }
+#ifdef USE_LIGHT_CALLER_ID
+  CallerIdScope caller_id_scope(*this, LightCallerId::LIGHT_CALLER_ID_NONE);
+#endif
   const bool had_effect = this->active_effect_index_ != 0;
   this->stop_effect_();  // schedules no write, unlike a call that sets effect 0
   if (!had_effect && values == this->remote_values && values == this->current_values) {
@@ -222,6 +247,41 @@ bool LightState::set_external_state(const LightColorValues &values) {
   this->publish_state();
   return true;
 }
+
+#ifdef USE_LIGHT_MOVE
+LightColorValues LightState::get_shown_values() {
+  if (!this->is_transformer_running_())
+    return this->current_values;
+  return this->transformer_->get_reached_values(this->current_values);
+}
+
+LightColorValues LightState::get_end_values() const {
+  if (!this->is_transformer_running_())
+    return this->remote_values;
+  return this->transformer_->get_end_values(this->remote_values);
+}
+
+void LightState::perform_move(LightCall &call, const LightColorValues &start) {
+  this->current_values = start;
+  call.move_ = LightCall::MOVE_BRIGHTNESS;
+  call.perform();
+}
+
+void LightState::stop_move() {
+  if (!this->moving_)
+    return;
+  // Not RGB, which a call would renormalise mid-transition
+  const LightColorValues shown = this->get_shown_values();
+  const float brightness = shown.get_brightness();
+  // Brightness 0 is set too, or the light turns on later at the move's target
+  auto call = this->make_call();
+  call.set_transition_length(0).set_state(brightness > 0.0f).set_brightness(brightness);
+  // With RGB lit, the move brings the white channels back to full on its way
+  if (shown.get_color_mode() & ColorCapability::COLD_WARM_WHITE)
+    call.set_cold_white(shown.get_cold_white()).set_warm_white(shown.get_warm_white());
+  call.perform();
+}
+#endif
 
 // Flattened so the listener loop runs inline here, not in the call_all copy the other lists share
 __attribute__((flatten)) void LightState::publish_state() {
@@ -407,22 +467,65 @@ void LightState::stop_effect_() {
   this->disable_loop_if_idle_();
 }
 
+#ifdef USE_LIGHT_BRIGHTNESS
+#ifdef USE_LIGHT_MOVE
+void LightState::start_transition_(const LightColorValues &target, uint32_t length, bool set_remote_values,
+                                   uint8_t move) {
+  this->moving_ = move != LightCall::MOVE_NONE;
+  // A light that was never on has no mode yet; a change from UNKNOWN would fade through off, and be published
+  if (this->moving_ && this->current_values.get_color_mode() == ColorMode::UNKNOWN)
+    this->current_values.set_color_mode(target.get_color_mode());
+  // A strip's own transition leaves current_values at its start; a move call sets current_values itself
+  const LightColorValues start = this->moving_ ? this->current_values : this->get_shown_values();
+  if (this->moving_) {
+    // Not the output's default, which eases and on a strip leaves current_values behind
+    this->transformer_ = make_unique<LightTransitionTransformer>(true);
+  } else if (this->transformer_ == nullptr || !this->transformer_->can_reuse()) {
+    this->transformer_ = this->output_->create_default_transition();
+  }
+  this->transformer_->setup(start, target, length);
+#else
 void LightState::start_transition_(const LightColorValues &target, uint32_t length, bool set_remote_values) {
-  this->transformer_ = this->output_->create_default_transition();
+  if (this->transformer_ == nullptr || !this->transformer_->can_reuse()) {
+    this->transformer_ = this->output_->create_default_transition();
+  }
   this->transformer_->setup(this->current_values, target, length);
+#endif
+  this->transformer_running_ = true;
+#ifdef USE_LIGHT_CALLER_ID
+  this->transformer_caller_id_ = this->call_caller_id_;
+#endif
   this->set_transformer_remote_values_(target, set_remote_values);
   // Enable loop while transition is active
   this->enable_loop();
 }
 
+void LightState::end_transformer_() {
+  this->transformer_running_ = false;
+  if (this->transformer_ != nullptr && !this->transformer_->can_reuse()) {
+    this->transformer_.reset();
+  }
+}
+#endif  // USE_LIGHT_BRIGHTNESS
+
 void LightState::start_flash_(const LightColorValues &target, uint32_t length, bool set_remote_values) {
   LightColorValues end_colors = this->remote_values;
   // If starting a flash if one is already happening, set end values to end values of current flash
   // Hacky but works
-  if (this->transformer_ != nullptr)
+  if (this->is_transformer_running_())
     end_colors = this->transformer_->get_start_values();
 
+  // A kept transition is freed here and created again by the next transition
   this->transformer_ = make_unique<LightFlashTransformer>(*this);
+#ifdef USE_LIGHT_CALLER_ID
+  this->transformer_caller_id_ = this->call_caller_id_;
+#endif
+#ifdef USE_LIGHT_BRIGHTNESS
+  this->transformer_running_ = true;
+#endif
+#ifdef USE_LIGHT_MOVE
+  this->moving_ = false;
+#endif
   this->transformer_->setup(end_colors, target, length);
   this->set_transformer_remote_values_(target, set_remote_values);
   // Enable loop while flash is active
@@ -431,7 +534,10 @@ void LightState::start_flash_(const LightColorValues &target, uint32_t length, b
 
 void LightState::set_immediately_(const LightColorValues &target, bool set_remote_values) {
   this->is_transformer_active_ = false;
-  this->transformer_ = nullptr;
+  this->end_transformer_();
+#ifdef USE_LIGHT_MOVE
+  this->moving_ = false;
+#endif
 #ifdef USE_LIGHT_TRANSITION_PUBLISH_INTERVAL
   this->transition_publish_enabled_ = false;
 #endif
@@ -445,7 +551,7 @@ void LightState::set_immediately_(const LightColorValues &target, bool set_remot
 
 void LightState::disable_loop_if_idle_() {
   // Only disable loop if both transformer and effect are inactive, and no pending writes
-  if (this->transformer_ == nullptr && this->get_active_effect_() == nullptr && !this->next_write_) {
+  if (!this->is_transformer_running_() && this->get_active_effect_() == nullptr && !this->next_write_) {
     this->disable_loop();
   }
 }

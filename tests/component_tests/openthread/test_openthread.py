@@ -345,6 +345,19 @@ def test_border_router_rcp_rejects_uart_conflicts(
         _run_final_validation(otbr_config, full_config)
 
 
+def test_border_router_rcp_accepts_auto_loaded_uart(
+    set_core_config: SetCoreConfigCallable,
+    otbr_config: ConfigType,
+    full_config: ConfigType,
+) -> None:
+    """usb_uart auto-loads uart with no entries, which claims no hardware UART."""
+    _set_esp32_idf_core(set_core_config, VARIANT_ESP32S3)
+    otbr_config[CONF_BORDER_ROUTER][CONF_RCP] = RCP_PINS
+    full_config["uart"] = []
+
+    _run_final_validation(otbr_config, full_config)
+
+
 @pytest.mark.parametrize(
     "rcp_config",
     [
@@ -483,8 +496,9 @@ def test_border_router_backbone_codegen(
     assert ("USE_OPENTHREAD_RCP_UART" in defines) is rcp
     assert sdkconfig[radio] is True
     assert ("USE_OPENTHREAD_BACKBONE_ETHERNET" in defines) is ethernet_backbone
+    assert ("USE_ETHERNET_CONNECT_STATE_LISTENERS" in defines) is ethernet_backbone
     assert get_define_value("ESPHOME_ETHERNET_CONNECT_STATE_LISTENERS") == (
-        "1" if ethernet_backbone else "0"
+        "1" if ethernet_backbone else None
     )
     assert ("USE_WIFI_CONNECT_STATE_LISTENERS" in defines) is not ethernet_backbone
     assert (sdkconfig.get("CONFIG_ESP_COEX_SW_COEXIST_ENABLE") is True) is coexistence
